@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Janitor Ai Chat Tweaks
 // @namespace    https://github.com/ajrc0re/JanitorAiChatTweaks
-// @version      1.8.1
+// @version      1.8.2
 // @description  Improves the JanitorAI and Saucepan chat interfaces
 // @match        https://janitorai.com/*
 // @match        https://saucepan.ai/*
@@ -671,8 +671,8 @@
     // Single line breaks become Markdown hard breaks (two trailing spaces)
     // so they don't get merged into one paragraph when the file is viewed.
     const fill = (t) => String(t)
-      .replace(/\{\{\s*user\s*\}\}/gi, userName)
-      .replace(/\{\{\s*char\s*\}\}/gi, charName)
+      .replace(/\{\{\s*(?:user|user_name)\s*\}\}/gi, userName)
+      .replace(/\{\{\s*(?:char|companion)\s*\}\}/gi, charName)
       .replace(/\r\n?/g, "\n")
       .replace(/[ \t]*\n(?!\n)/g, (m, off, str) => (off > 0 && str[off - 1] === "\n" ? "\n" : "  \n"));
 
@@ -692,7 +692,7 @@
       out.push(`### #${i + 1} · ${m.isBot ? charName : userName}`, "");
       out.push(fill(m.text || "").trim(), "");
     });
-    return { text: out.join("\n").replace(/\n{3,}/g, "\n\n"), title, count };
+    return { text: out.join("\n").replace(/\n{3,}/g, "\n\n"), title, count, persona: chat.personaAbout !== null };
   }
 
   function safeFileName(name) {
@@ -731,7 +731,7 @@
       return;
     }
     downloadText(md.text, safeFileName(md.title));
-    setExportStatus(`Saved ${md.count} message${md.count === 1 ? "" : "s"}`);
+    setExportStatus(`Saved ${md.count} message${md.count === 1 ? "" : "s"}${include && !md.persona ? " (persona not found)" : ""}`);
   }
 
   function buildExportFlyout() {
@@ -770,7 +770,15 @@
       setExportStatus(chat ? `${n} message${n === 1 ? "" : "s"}` : "Chat not loaded yet");
     };
     showCount();
-    if (site.refresh) site.refresh().then(() => { if (isExportOpen()) showCount(); });
+    if (site.refresh) {
+      // Hold the download until the chat (and persona) are loaded.
+      const go = fly.querySelector(".jct-export-go");
+      go.disabled = true;
+      site.refresh().then(() => {
+        go.disabled = false;
+        if (isExportOpen()) showCount();
+      });
+    }
     fly.hidden = false;
     btn.setAttribute("aria-expanded", "true");
     positionFlyout(fly, btn);
@@ -1114,10 +1122,37 @@
 
   // Refresh the cache when the page's list isn't reachable. Called before
   // a flyout fills itself in.
+  // The persona this chat uses, as the app picks it: the one linked to the
+  // chat, else the default one, else the first. Read-only requests.
+  let spPersona = null; // { chatId, name, about }
+
+  async function spLoadPersona(chatId) {
+    let linked = null;
+    try {
+      const rel = await spApi(`/api/v1/persona-chat-relationship?chat_id=${encodeURIComponent(chatId)}`);
+      linked = rel && rel.persona_id;
+    } catch (e) { linked = null; }
+    const me = await spApi("/api/v1/users/me");
+    let list = me && Array.isArray(me.personas) ? me.personas : null;
+    if (!list) {
+      const data = await spApi("/api/v1/personas");
+      list = data && Array.isArray(data.personas) ? data.personas : [];
+    }
+    list = list.filter(Boolean);
+    const p = (linked && list.find((x) => x.id === linked))
+      || (me && me.default_persona_id && list.find((x) => x.id === me.default_persona_id))
+      || list[0] || null;
+    const name = p ? String(p.chat_name || "").trim() || String(p.name || "").trim() : "";
+    return { chatId, name: name || String((me && me.name) || "").trim() || null, about: p ? String(p.description || "") : "" };
+  }
+
   async function spRefresh() {
-    if (spListProps()) return;
     const chatId = spChatId();
     if (!chatId) return;
+    if (!spPersona || spPersona.chatId !== chatId) {
+      try { spPersona = await spLoadPersona(chatId); } catch (e) { /* keep what we had */ }
+    }
+    if (spListProps()) return;
     try {
       const data = await spFetchState(chatId);
       spCache = { chatId, messages: data.messages.filter(Boolean) };
@@ -1178,6 +1213,7 @@
       const m = spPickMessage(g, selected);
       return m ? { isBot: m.role !== "user", text: typeof m.content === "string" ? m.content : null, raw: m } : null;
     });
+    const persona = spPersona && spPersona.chatId === spChatId() ? spPersona : null;
     const bot = messages.find((m) => m && m.isBot && m.raw.author);
     const user = messages.find((m) => m && !m.isBot && m.raw.author);
     const charName = String((bot && bot.raw.author) || "Character").trim();
@@ -1186,8 +1222,8 @@
     return {
       title,
       charName,
-      userName: String((user && user.raw.author) || "You").trim(),
-      personaAbout: null,
+      userName: String((persona && persona.name) || (user && user.raw.author) || "You").trim(),
+      personaAbout: persona ? persona.about : null,
       messages,
     };
   }
@@ -1391,7 +1427,6 @@
       label: "Saucepan",
       styling: false,
       minKeep: 1,
-      hasPersona: false,
       controls: spControls,
       inputBox: spInputBox,
       listMessages: () => {
@@ -2188,6 +2223,7 @@ ${keepIconSel ? `
   cursor: pointer;
   flex: none;
 }
+#jct-export-flyout .jct-export-go[disabled] { opacity: 0.4; cursor: default; }
 #jct-export-flyout .jct-export-go:hover,
 #jct-strip-flyout .jct-strip-go:hover { filter: brightness(1.1); }
 #jct-strip-flyout .jct-strip-go[disabled] { opacity: 0.4; cursor: default; filter: none; }
